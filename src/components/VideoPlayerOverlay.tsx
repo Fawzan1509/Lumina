@@ -1032,7 +1032,9 @@ export const VideoPlayerOverlay = memo(function VideoPlayerOverlay({
       >
         {hasNativeCppSurface && (
           <NativeWebGLVideoCanvas
+            mediaKey={item.id}
             isPlaying={snapshot.status === 'playing'}
+            isLoading={snapshot.status === 'loading'}
             canvasRef={nativeCanvasRef}
             onCppAmbientRgb={handleCppAmbientRgb}
             onClick={() => {

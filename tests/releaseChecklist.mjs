@@ -251,9 +251,56 @@ async function main() {
     const hashAfter = crypto.createHash('sha256').update(fs.readFileSync(enSubPath)).digest('hex');
     assert(hashBefore === hashAfter, 'Original local subtitle file was altered!');
 
-    // Wait for playback to settle, open Language Study Mode, and seek via native libVLC (or HTML5 fallback)
+    // Wait for playback to settle, verify REAL non-black video frames render on screen, then open Language Study Mode
     await cdp.evalJs(`document.querySelector('[data-testid="movies-grid"] article button')?.click();`);
-    await sleep(1600);
+    await sleep(2200);
+
+    const visualCheck = await cdp.evalJs(`(() => {
+      const canvas = document.querySelector('[data-testid="cinema-native-vlc-surface"]');
+      if (canvas && canvas.tagName === 'CANVAS' && canvas.width > 0 && canvas.height > 0) {
+        const probe = document.createElement('canvas');
+        probe.width = 32;
+        probe.height = 18;
+        const ctx = probe.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(canvas, 0, 0, 32, 18);
+          const data = ctx.getImageData(0, 0, 32, 18).data;
+          let maxLum = 0;
+          for (let i = 0; i < data.length; i += 4) {
+            const lum = Math.max(data[i], data[i + 1], data[i + 2]);
+            if (lum > maxLum) maxLum = lum;
+          }
+          return { surface: 'cpp-webgl-canvas', width: canvas.width, height: canvas.height, maxLum };
+        }
+      }
+      const video = document.querySelector('[data-testid="cinema-video-element"]');
+      if (video && video.videoWidth > 0 && video.videoHeight > 0) {
+        const probe = document.createElement('canvas');
+        probe.width = 32;
+        probe.height = 18;
+        const ctx = probe.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, 32, 18);
+          const data = ctx.getImageData(0, 0, 32, 18).data;
+          let maxLum = 0;
+          for (let i = 0; i < data.length; i += 4) {
+            const lum = Math.max(data[i], data[i + 1], data[i + 2]);
+            if (lum > maxLum) maxLum = lum;
+          }
+          return { surface: 'direct-gpu-video', width: video.videoWidth, height: video.videoHeight, maxLum };
+        }
+      }
+      return {
+        surface: 'none',
+        canvasW: canvas ? canvas.width || 0 : -1,
+        videoW: video ? video.videoWidth || 0 : -1,
+        maxLum: 0,
+      };
+    })()`);
+    assert(
+      visualCheck && visualCheck.maxLum > 18,
+      `Video player rendered pitch-black screen instead of decoded frames: ${JSON.stringify(visualCheck)}`
+    );
 
     await cdp.evalJs(`document.querySelector('[data-testid="video-language-mode-btn"]')?.click();`);
     await sleep(400);

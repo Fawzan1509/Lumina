@@ -93,13 +93,36 @@ test('Integration: NativeLibVlcController discovers bundled runtime and rejects 
 
   if (process.platform === 'win32' || runtime.available) {
     assert.equal(runtime.available, true, 'Bundled VLC runtime must be detected');
-    const playRes = await ctrl.load({ filePath: realMp4, startPositionSec: 2, autoplay: true });
+    const playRes = await ctrl.load({ filePath: realMp4, startPositionSec: 0.5, autoplay: true });
     assert.equal(playRes.ok, true);
     assert.ok(
       playRes.renderMode === 'cpp-webgl-i420' ||
         (playRes.streamUrl && playRes.streamUrl.startsWith('http://127.0.0.1:')),
       'Expected either C++17 zero-MJPEG WebGL2 I420 mode or loopback stream URL'
     );
+
+    if (playRes.renderMode === 'cpp-webgl-i420') {
+      let decodedFrame = null;
+      for (let i = 0; i < 40; i += 1) {
+        const f = ctrl.pullNativeVideoFrame(0);
+        if (f && f.width > 0 && f.height > 0 && f.i420.byteLength >= f.width * f.height) {
+          let maxY = 0;
+          const yLen = f.width * f.height;
+          for (let p = 0; p < yLen; p += 17) {
+            if (f.i420[p] > maxY) maxY = f.i420[p];
+          }
+          if (maxY > 28) {
+            decodedFrame = { width: f.width, height: f.height, seq: f.seq, maxY };
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(
+        decodedFrame,
+        'Native C++17 libVLC vmem engine must deliver real non-black decoded I420 video frames (not pitch black)'
+      );
+    }
 
     // Position restore & clean stop teardown
     ctrl.seek(3);

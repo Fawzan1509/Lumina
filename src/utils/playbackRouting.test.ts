@@ -5,6 +5,7 @@ import {
   extractLowerExtension,
   getDirectMediaMimeType,
   getPlaybackRouteLabel,
+  hasBrowserCodecSupportForDirectVideo,
   shouldPreferDirectGpuFastPath,
 } from './playbackRouting';
 
@@ -33,6 +34,16 @@ test('shouldPreferDirectGpuFastPath routes VLC-only formats to native libVLC', (
 
 test('shouldPreferDirectGpuFastPath respects forceLibVlc fallback flag', () => {
   assert.equal(shouldPreferDirectGpuFastPath('ac3-inside.mp4', 'video', true), false);
+});
+
+test('hasBrowserCodecSupportForDirectVideo routes MP4 away from stock Electron when H.264 is unsupported', () => {
+  const stockElectronCanPlay = () => '';
+  const chromeCanPlay = (mime: string) => (mime.includes('avc1') ? 'probably' : '');
+  assert.equal(hasBrowserCodecSupportForDirectVideo('movie.mp4', 'video', stockElectronCanPlay), false);
+  assert.equal(hasBrowserCodecSupportForDirectVideo('movie.m4v', 'video', stockElectronCanPlay), false);
+  assert.equal(hasBrowserCodecSupportForDirectVideo('clip.webm', 'video', stockElectronCanPlay), true);
+  assert.equal(hasBrowserCodecSupportForDirectVideo('movie.mp4', 'video', chromeCanPlay), true);
+  assert.equal(hasBrowserCodecSupportForDirectVideo('song.mp3', 'audio', stockElectronCanPlay), true);
 });
 
 test('getDirectMediaMimeType maps common media containers accurately', () => {

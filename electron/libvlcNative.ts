@@ -602,25 +602,30 @@ export class NativeLibVlcController {
     this.disposeInstance();
     this.hwAccelEnabled = hwAccel;
 
-    const hwArg = hwAccel
+    const useCppVmem = getNativeCoreStatus().available;
+    // IMPORTANT: VLC 3.0.x on Windows with --avcodec-hw=d3d11va decodes into D3D11_OPAQUE GPU
+    // surfaces that cannot be read back into vmem I420 planes (resulting in audio-only + pitch-black
+    // video). When using libvlc_video_set_callbacks (C++17 I420 -> WebGL2 GPU shader), decode into
+    // planar I420 RAM with multi-threaded FFmpeg (--avcodec-hw=none --avcodec-threads=0) and let
+    // libvlc_video_set_callbacks bind vmem internally without forcing global --vout=vmem.
+    const hwArg = useCppVmem
+      ? '--avcodec-hw=none'
+      : hwAccel
       ? process.platform === 'win32'
-        ? '--avcodec-hw=d3d11va'
+        ? '--avcodec-hw=none'
         : '--avcodec-hw=any'
       : '--avcodec-hw=none';
 
-    const useCppVmem = getNativeCoreStatus().available;
     const args = [
       '--quiet',
-      useCppVmem ? '--vout=vmem' : '--vout=vdummy',
+      ...(useCppVmem ? [] : ['--vout=vdummy']),
       '--no-video-title-show',
       '--no-osd',
       '--no-snapshot-preview',
       '--drop-late-frames',
-      '--skip-frames',
       '--avcodec-threads=0',
-      '--avcodec-fast',
-      '--file-caching=150',
-      '--network-caching=150',
+      '--file-caching=200',
+      '--network-caching=200',
       this.pitchPreservation ? '--audio-time-stretch' : '--no-audio-time-stretch',
       hwArg,
     ];
@@ -636,10 +641,10 @@ export class NativeLibVlcController {
       return false;
     }
 
-    this.runtimeInfo.hwAccelActiveLabel = hwAccel
-      ? process.platform === 'win32'
-        ? 'Active (D3D11VA Hardware Decode)'
-        : 'Active (OS Hardware Decode)'
+    this.runtimeInfo.hwAccelActiveLabel = useCppVmem
+      ? 'Active (C++17 Multi-Thread I420 + WebGL2 GPU)'
+      : hwAccel
+      ? 'Active (OS Hardware Decode)'
       : 'Disabled (CPU Software Decode)';
 
     return true;

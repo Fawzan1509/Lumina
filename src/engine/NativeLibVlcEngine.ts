@@ -6,6 +6,7 @@ import type {
 } from '../types/media';
 import {
   getPlaybackRouteLabel,
+  hasBrowserCodecSupportForDirectVideo,
   shouldPreferDirectGpuFastPath,
 } from '../utils/playbackRouting';
 import { clampVolume } from '../utils/vlcEffects';
@@ -57,6 +58,7 @@ export class NativeLibVlcEngine implements PlaybackEngine {
   private usingDirectGpuSession = false;
   private directGpuMediaDetails: PlaybackSnapshot['mediaDetails'] | undefined;
   private forceLibVlcIds = new Set<string>();
+  private blackVideoWatchdog: number | null = null;
   private lastLoadOptions: { startPositionSec: number; autoplay: boolean } = {
     startPositionSec: 0,
     autoplay: true,
@@ -78,6 +80,66 @@ export class NativeLibVlcEngine implements PlaybackEngine {
     engineLabel: 'Embedded Native libVLC',
   };
 
+  private clearBlackVideoWatchdog(): void {
+    if (this.blackVideoWatchdog !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.blackVideoWatchdog);
+      this.blackVideoWatchdog = null;
+    }
+  }
+
+  private triggerDirectGpuFailover(resumePos: number): void {
+    if (!this.currentItem || !this.runtimeInfo.available) return;
+    if (this.forceLibVlcIds.has(this.currentItem.id)) return;
+    const failedItem = this.currentItem;
+    this.clearBlackVideoWatchdog();
+    this.forceLibVlcIds.add(failedItem.id);
+    this.usingDirectGpuSession = false;
+    void this.loadViaLibVlc(failedItem, resumePos, this.lastLoadOptions.autoplay);
+  }
+
+  private checkDirectGpuVideoTrack(fbSnap: PlaybackSnapshot): void {
+    if (
+      !this.usingDirectGpuSession ||
+      !this.currentItem ||
+      this.currentItem.kind !== 'video' ||
+      !this.runtimeInfo.available ||
+      this.forceLibVlcIds.has(this.currentItem.id)
+    ) {
+      return;
+    }
+
+    const el = this.getMediaElement();
+    if (!(el instanceof HTMLVideoElement)) return;
+
+    if (el.videoWidth > 0 && el.videoHeight > 0) {
+      this.clearBlackVideoWatchdog();
+      return;
+    }
+
+    // Chromium can decode audio-only for HEVC/H.265/MPEG-4/unsupported H.264 MP4s
+    // without firing a MediaError (leaving videoWidth=0 and a pitch-black screen).
+    if (
+      (fbSnap.status === 'playing' || fbSnap.status === 'paused') &&
+      el.readyState >= 1 &&
+      this.blackVideoWatchdog === null &&
+      typeof window !== 'undefined'
+    ) {
+      const watchItemId = this.currentItem.id;
+      this.blackVideoWatchdog = window.setTimeout(() => {
+        this.blackVideoWatchdog = null;
+        if (!this.usingDirectGpuSession || this.currentItem?.id !== watchItemId) return;
+        const currentEl = this.getMediaElement();
+        if (
+          currentEl instanceof HTMLVideoElement &&
+          (currentEl.videoWidth === 0 || currentEl.videoHeight === 0)
+        ) {
+          const resumePos = Math.max(currentEl.currentTime || 0, this.lastLoadOptions.startPositionSec);
+          this.triggerDirectGpuFailover(resumePos);
+        }
+      }, 450);
+    }
+  }
+
   constructor(fallbackEngine: Html5PlaybackEngine) {
     this.fallbackEngine = fallbackEngine;
 
@@ -93,13 +155,13 @@ export class NativeLibVlcEngine implements PlaybackEngine {
         this.runtimeInfo.available &&
         !this.forceLibVlcIds.has(this.currentItem.id)
       ) {
-        const failedItem = this.currentItem;
         const resumePos = Math.max(fbSnap.currentTimeSec || 0, this.lastLoadOptions.startPositionSec);
-        this.forceLibVlcIds.add(failedItem.id);
-        this.usingDirectGpuSession = false;
-        void this.loadViaLibVlc(failedItem, resumePos, this.lastLoadOptions.autoplay);
+        this.triggerDirectGpuFailover(resumePos);
         return;
       }
+
+      // Also detect silent audio-only decode (videoWidth=0) and fail over to native libVLC
+      this.checkDirectGpuVideoTrack(fbSnap);
 
       const routeLabel = this.usingDirectGpuSession
         ? getPlaybackRouteLabel('direct-gpu')
@@ -253,15 +315,33 @@ export class NativeLibVlcEngine implements PlaybackEngine {
   }
 
   async load(item: MediaItem, startPositionSec = 0, autoplay = true): Promise<void> {
+    this.clearBlackVideoWatchdog();
     this.currentItem = item;
     this.lastLoadOptions = { startPositionSec, autoplay };
     const bridge = typeof window !== 'undefined' ? window.luminaDesktop : undefined;
     const nativePath = this.resolveLocalPathForNative(item);
 
-    // Tier 1: Direct GPU Hardware Fast-Path in Electron for MP4/WebM/MP3/FLAC/WAV/OGG/M4A
+    const canPlayProbe =
+      typeof document !== 'undefined'
+        ? (mime: string) => {
+            const probeEl =
+              this.videoElement instanceof HTMLVideoElement
+                ? this.videoElement
+                : document.createElement('video');
+            return typeof probeEl.canPlayType === 'function' ? probeEl.canPlayType(mime) : '';
+          }
+        : undefined;
+
+    const browserDecodesDirectVideo =
+      item.kind !== 'video' ||
+      !this.runtimeInfo.available ||
+      hasBrowserCodecSupportForDirectVideo(nativePath || item.fileName, item.kind, canPlayProbe);
+
+    // Tier 1: Direct GPU Hardware Fast-Path in Electron when Chromium supports the container's codecs
     if (
       bridge?.getDirectMediaUrl &&
       nativePath &&
+      browserDecodesDirectVideo &&
       shouldPreferDirectGpuFastPath(
         nativePath || item.fileName,
         item.kind,
@@ -339,6 +419,7 @@ export class NativeLibVlcEngine implements PlaybackEngine {
   }
 
   stop(): void {
+    this.clearBlackVideoWatchdog();
     if (this.usingNativeSession && window.luminaDesktop?.libvlcStop) {
       void window.luminaDesktop.libvlcStop();
       this.usingNativeSession = false;
@@ -353,6 +434,7 @@ export class NativeLibVlcEngine implements PlaybackEngine {
         durationSec: 0,
         bufferedFraction: 0,
         nativeVideoStreamUrl: null,
+        nativeVideoRenderMode: null,
         errorMessage: null,
       });
       return;
@@ -450,6 +532,7 @@ export class NativeLibVlcEngine implements PlaybackEngine {
   }
 
   destroy(): void {
+    this.clearBlackVideoWatchdog();
     this.unsubFallback?.();
     this.unsubNativeStatus?.();
     this.unsubFallback = null;

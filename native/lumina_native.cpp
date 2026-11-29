@@ -136,9 +136,8 @@ void computeAmbientPaletteI420(I420FrameSlot& slot) {
 struct NativeVlcFrameEngine {
   std::mutex mtx;
   I420FrameSlot slots[3];
-  int writeIdx = 0;
-  int readyIdx = 1;
-  int readIdx = 2;
+  bool slotInUse[3] = {false, false, false};
+  int readyIdx = 0;
 
   std::atomic<uint32_t> maxWidth{1920};
   std::atomic<uint32_t> maxHeight{1080};
@@ -148,8 +147,8 @@ struct NativeVlcFrameEngine {
   uint8_t lastAmbientRgb[12] = {24, 34, 58, 30, 42, 66, 22, 32, 54, 28, 38, 60};
 
   void allocateForDimensions(uint32_t w, uint32_t h) {
-    // Ensure even dimensions required for I420 (YUV 4:2:0)
-    w = std::max<uint32_t>(16, w & ~1u);
+    // Ensure 4-byte aligned width and even height for I420 (YUV 4:2:0) & WebGL upload
+    w = std::max<uint32_t>(16, w & ~3u);
     h = std::max<uint32_t>(16, h & ~1u);
     const uint32_t ySize = w * h;
     const uint32_t uvSize = (w / 2) * (h / 2);
@@ -158,16 +157,36 @@ struct NativeVlcFrameEngine {
     std::lock_guard<std::mutex> lock(mtx);
     configuredWidth = w;
     configuredHeight = h;
+    readyIdx = 0;
     for (int i = 0; i < 3; ++i) {
+      slotInUse[i] = false;
       slots[i].width = w;
       slots[i].height = h;
       slots[i].ySize = ySize;
       slots[i].uvSize = uvSize;
+      slots[i].seq = 0;
       slots[i].data.resize(totalSize, 0);
-      // Neutral gray/black YUV init (Y=16, U=128, V=128)
+      // Neutral black YUV init (Y=16, U=128, V=128)
       std::memset(slots[i].data.data(), 16, ySize);
       std::memset(slots[i].data.data() + ySize, 128, uvSize * 2);
     }
+  }
+
+  void publishSlotLocked(int slotIdx) {
+    if (slotIdx < 0 || slotIdx >= 3) return;
+    I420FrameSlot& written = slots[slotIdx];
+    if (written.data.empty()) return;
+
+    const uint64_t nextSeq = frameCounter.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const bool sampleAmbient = (nextSeq == 1 || (nextSeq % 6) == 0);
+    written.seq = nextSeq;
+    if (sampleAmbient) {
+      computeAmbientPaletteI420(written);
+      std::memcpy(lastAmbientRgb, written.ambientRgb, 12);
+    } else {
+      std::memcpy(written.ambientRgb, lastAmbientRgb, 12);
+    }
+    readyIdx = slotIdx;
   }
 };
 
@@ -193,7 +212,7 @@ unsigned vlcFormatCb(void** opaque,
     srcH = static_cast<uint32_t>(std::round(srcH * scale));
   }
 
-  srcW = std::max<uint32_t>(16, srcW & ~1u);
+  srcW = std::max<uint32_t>(16, srcW & ~3u);
   srcH = std::max<uint32_t>(16, srcH & ~1u);
 
   // Request planar I420 directly so libVLC avoids CPU YUV->RGB conversion
@@ -224,38 +243,53 @@ void* vlcLockCb(void* opaque, void** planes) {
   if (!eng || !planes) return nullptr;
 
   std::lock_guard<std::mutex> lock(eng->mtx);
-  I420FrameSlot& slot = eng->slots[eng->writeIdx];
+  int chosen = -1;
+  // Pick a free slot that is neither currently displayed (readyIdx) nor locked
+  for (int i = 0; i < 3; ++i) {
+    if (i != eng->readyIdx && !eng->slotInUse[i]) {
+      chosen = i;
+      break;
+    }
+  }
+  if (chosen < 0) {
+    chosen = (eng->readyIdx + 1) % 3;
+  }
+
+  I420FrameSlot& slot = eng->slots[chosen];
   if (slot.data.empty()) return nullptr;
+  eng->slotInUse[chosen] = true;
   planes[0] = slot.data.data();
   planes[1] = slot.data.data() + slot.ySize;
   planes[2] = slot.data.data() + slot.ySize + slot.uvSize;
-  return reinterpret_cast<void*>(static_cast<uintptr_t>(eng->writeIdx + 1));
+  return reinterpret_cast<void*>(static_cast<uintptr_t>(chosen + 1));
 }
 
-void vlcUnlockCb(void* /*opaque*/, void* /*picture*/, void* const* /*planes*/) {
-  // No-op: publication happens in vlcDisplayCb when frame presentation timestamp arrives
-}
-
-void vlcDisplayCb(void* opaque, void* /*picture*/) {
+void vlcUnlockCb(void* opaque, void* picture, void* const* /*planes*/) {
   auto* eng = static_cast<NativeVlcFrameEngine*>(opaque);
   if (!eng) return;
 
-  const uint64_t nextSeq = eng->frameCounter.fetch_add(1, std::memory_order_acq_rel) + 1;
+  std::lock_guard<std::mutex> lock(eng->mtx);
+  const int slotIdx = static_cast<int>(reinterpret_cast<uintptr_t>(picture)) - 1;
+  if (slotIdx >= 0 && slotIdx < 3) {
+    eng->slotInUse[slotIdx] = false;
+    // If no frame has been published yet since reset/start (e.g. initial frame or paused seek),
+    // publish immediately so the viewport never stays black waiting for display timing.
+    if (eng->slots[eng->readyIdx].seq == 0) {
+      eng->publishSlotLocked(slotIdx);
+    }
+  }
+}
 
-  // Sample ambient light every 6th frame (~5 Hz at 30fps) directly from I420 in C++
-  const bool sampleAmbient = (nextSeq == 1 || (nextSeq % 6) == 0);
+void vlcDisplayCb(void* opaque, void* picture) {
+  auto* eng = static_cast<NativeVlcFrameEngine*>(opaque);
+  if (!eng) return;
 
   std::lock_guard<std::mutex> lock(eng->mtx);
-  I420FrameSlot& written = eng->slots[eng->writeIdx];
-  written.seq = nextSeq;
-  if (sampleAmbient) {
-    computeAmbientPaletteI420(written);
-    std::memcpy(eng->lastAmbientRgb, written.ambientRgb, 12);
-  } else {
-    std::memcpy(written.ambientRgb, eng->lastAmbientRgb, 12);
+  const int slotIdx = static_cast<int>(reinterpret_cast<uintptr_t>(picture)) - 1;
+  if (slotIdx >= 0 && slotIdx < 3) {
+    eng->slotInUse[slotIdx] = false;
+    eng->publishSlotLocked(slotIdx);
   }
-  // Swap writeIdx and readyIdx cleanly; reader always pulls readyIdx
-  std::swap(eng->writeIdx, eng->readyIdx);
 }
 
 std::string toLowerAscii(std::string s) {
@@ -331,8 +365,9 @@ LUMINA_EXPORT int lumina_vlc_engine_attach(void* handle,
   if (!handle || !libvlcMp || !setCallbacksAddr || !setFormatCallbacksAddr) return 0;
   auto setCbs = reinterpret_cast<fn_libvlc_video_set_callbacks>(setCallbacksAddr);
   auto setFmtCbs = reinterpret_cast<fn_libvlc_video_set_format_callbacks>(setFormatCallbacksAddr);
-  setFmtCbs(libvlcMp, &vlcFormatCb, &vlcCleanupCb);
+  // Register opaque handle via set_callbacks before setting format callbacks
   setCbs(libvlcMp, &vlcLockCb, &vlcUnlockCb, &vlcDisplayCb, handle);
+  setFmtCbs(libvlcMp, &vlcFormatCb, &vlcCleanupCb);
   return 1;
 }
 
@@ -387,8 +422,8 @@ LUMINA_EXPORT int lumina_vlc_engine_attach_libvlc(void* handle,
   fn_libvlc_video_set_callbacks setCbs = nullptr;
   fn_libvlc_video_set_format_callbacks setFmtCbs = nullptr;
   if (!resolveLibvlcVideoFns(libvlcPath, setCbs, setFmtCbs)) return 0;
-  setFmtCbs(libvlcMp, &vlcFormatCb, &vlcCleanupCb);
   setCbs(libvlcMp, &vlcLockCb, &vlcUnlockCb, &vlcDisplayCb, handle);
+  setFmtCbs(libvlcMp, &vlcFormatCb, &vlcCleanupCb);
   return 1;
 }
 
@@ -409,6 +444,7 @@ LUMINA_EXPORT int lumina_vlc_engine_reset(void* handle) {
   auto* eng = static_cast<NativeVlcFrameEngine*>(handle);
   std::lock_guard<std::mutex> lock(eng->mtx);
   for (int i = 0; i < 3; ++i) {
+    eng->slotInUse[i] = false;
     eng->slots[i].seq = 0;
   }
   return 1;
@@ -457,19 +493,23 @@ LUMINA_EXPORT int lumina_vlc_engine_inject_test_i420(void* handle,
                                                      uint8_t vVal) {
   if (!handle) return 0;
   auto* eng = static_cast<NativeVlcFrameEngine*>(handle);
-  eng->allocateForDimensions(width, height);
+  const uint32_t targetW = std::max<uint32_t>(16, width & ~3u);
+  const uint32_t targetH = std::max<uint32_t>(16, height & ~1u);
+  if (eng->configuredWidth != targetW || eng->configuredHeight != targetH) {
+    eng->allocateForDimensions(targetW, targetH);
+  }
   void* planes[3] = {nullptr, nullptr, nullptr};
   void* pic = vlcLockCb(handle, planes);
   if (!pic || !planes[0] || !planes[1] || !planes[2]) return 0;
 
+  const int slotIdx = static_cast<int>(reinterpret_cast<uintptr_t>(pic)) - 1;
   {
     std::lock_guard<std::mutex> lock(eng->mtx);
-    I420FrameSlot& slot = eng->slots[eng->writeIdx];
+    I420FrameSlot& slot = eng->slots[slotIdx];
     std::memset(planes[0], yVal, slot.ySize);
     std::memset(planes[1], uVal, slot.uvSize);
     std::memset(planes[2], vVal, slot.uvSize);
   }
-  vlcUnlockCb(handle, pic, planes);
   vlcDisplayCb(handle, pic);
   return 1;
 }

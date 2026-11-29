@@ -49,6 +49,28 @@ export function shouldPreferDirectGpuFastPath(
   return DIRECT_GPU_VIDEO_EXTS.has(ext);
 }
 
+/**
+ * Verifies whether Chromium's built-in <video> decoder actually supports the primary
+ * codec of a direct-GPU video container. Stock Electron binaries ship without
+ * proprietary H.264/HEVC codecs (so <video> plays AAC/MP3 audio with videoWidth=0
+ * and a pitch-black screen unless routed to bundled native libVLC).
+ */
+export function hasBrowserCodecSupportForDirectVideo(
+  fileNameOrPath: string,
+  kind: MediaKind,
+  canPlayType?: (mime: string) => string
+): boolean {
+  if (kind !== 'video') return true;
+  const ext = extractLowerExtension(fileNameOrPath);
+  if (ext === '.webm' || ext === '.ogv') return true;
+  if (ext === '.mp4' || ext === '.m4v') {
+    if (!canPlayType) return true;
+    const h264Support = canPlayType('video/mp4; codecs="avc1.42E01E"');
+    return h264Support === 'probably' || h264Support === 'maybe';
+  }
+  return false;
+}
+
 export function getPlaybackRouteLabel(mode: PlaybackRouteMode): string {
   switch (mode) {
     case 'direct-gpu':

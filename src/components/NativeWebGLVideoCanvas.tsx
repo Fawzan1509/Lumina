@@ -2,6 +2,8 @@ import { memo, useEffect, useRef, type CSSProperties } from 'react';
 
 interface NativeWebGLVideoCanvasProps {
   isPlaying: boolean;
+  isLoading?: boolean;
+  mediaKey?: string;
   className?: string;
   style?: CSSProperties;
   canvasRef?: React.MutableRefObject<HTMLCanvasElement | null>;
@@ -92,13 +94,20 @@ function createPlaneTexture(gl: WebGLRenderingContext | WebGL2RenderingContext):
   return tex;
 }
 
+function clampByte(v: number): number {
+  return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
 /**
  * Hardware-accelerated WebGL2 GPU canvas consuming planar I420 YUV frames directly
  * from Lumina's compiled C++17 native libVLC callback engine (zero MJPEG encoding,
- * zero CPU YUV->RGB conversion, zero HTTP proxy overhead).
+ * zero CPU YUV->RGB conversion, zero HTTP proxy overhead), with automatic WebGL1
+ * and Canvas2D fallback if GPU WebGL context initialization fails.
  */
 export const NativeWebGLVideoCanvas = memo(function NativeWebGLVideoCanvas({
   isPlaying,
+  isLoading = false,
+  mediaKey = '',
   className,
   style,
   canvasRef,
@@ -107,6 +116,7 @@ export const NativeWebGLVideoCanvas = memo(function NativeWebGLVideoCanvas({
 }: NativeWebGLVideoCanvasProps) {
   const localCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastSeqRef = useRef(0);
+  const paintedForKeyRef = useRef(false);
   const ambientCbRef = useRef(onCppAmbientRgb);
   ambientCbRef.current = onCppAmbientRgb;
 
@@ -118,6 +128,13 @@ export const NativeWebGLVideoCanvas = memo(function NativeWebGLVideoCanvas({
     texV: WebGLTexture;
     texW: number;
     texH: number;
+  } | null>(null);
+
+  const ctx2dRef = useRef<{
+    ctx: CanvasRenderingContext2D;
+    imageData: ImageData | null;
+    w: number;
+    h: number;
   } | null>(null);
 
   useEffect(() => {
@@ -141,12 +158,27 @@ export const NativeWebGLVideoCanvas = memo(function NativeWebGLVideoCanvas({
         stencil: false,
         preserveDrawingBuffer: true,
       });
-    if (!gl) return;
+
+    if (!gl) {
+      const ctx2d = canvas.getContext('2d');
+      if (ctx2d) {
+        ctx2dRef.current = { ctx: ctx2d, imageData: null, w: 0, h: 0 };
+      }
+      return () => {
+        ctx2dRef.current = null;
+      };
+    }
 
     const isWebGL2 = Boolean(gl2);
     const vs = compileShader(gl, gl.VERTEX_SHADER, isWebGL2 ? VERT_SRC : VERT_SRC_GL1);
     const fs = compileShader(gl, gl.FRAGMENT_SHADER, isWebGL2 ? FRAG_SRC : FRAG_SRC_GL1);
-    if (!vs || !fs) return;
+    if (!vs || !fs) {
+      const ctx2d = canvas.getContext('2d');
+      if (ctx2d) {
+        ctx2dRef.current = { ctx: ctx2d, imageData: null, w: 0, h: 0 };
+      }
+      return;
+    }
 
     const program = gl.createProgram();
     if (!program) return;
@@ -206,6 +238,12 @@ export const NativeWebGLVideoCanvas = memo(function NativeWebGLVideoCanvas({
     };
   }, []);
 
+  // Reset sequence tracking cleanly whenever switching videos
+  useEffect(() => {
+    lastSeqRef.current = 0;
+    paintedForKeyRef.current = false;
+  }, [mediaKey]);
+
   useEffect(() => {
     const pullFrame = window.luminaDesktop?.libvlcPullFrame;
     if (!pullFrame) return;
@@ -213,11 +251,55 @@ export const NativeWebGLVideoCanvas = memo(function NativeWebGLVideoCanvas({
     let cancelled = false;
     let rafId = 0;
     let inFlight = false;
+    let idlePaintRetries = 0;
+
+    const drawSoftware2d = (width: number, height: number, i420: Uint8Array) => {
+      const sw = ctx2dRef.current;
+      const canvas = localCanvasRef.current;
+      if (!sw || !canvas) return;
+      const ySize = width * height;
+      const uvW = width >> 1;
+      const uvH = height >> 1;
+      const uvSize = uvW * uvH;
+      if (i420.byteLength < ySize + uvSize * 2) return;
+
+      if (sw.w !== width || sw.h !== height || !sw.imageData) {
+        canvas.width = width;
+        canvas.height = height;
+        sw.imageData = sw.ctx.createImageData(width, height);
+        sw.w = width;
+        sw.h = height;
+      }
+
+      const rgba = sw.imageData.data;
+      const uOff = ySize;
+      const vOff = ySize + uvSize;
+      let dst = 0;
+      for (let py = 0; py < height; py += 1) {
+        const yRow = py * width;
+        const uvRow = (py >> 1) * uvW;
+        for (let px = 0; px < width; px += 1) {
+          const c = i420[yRow + px] - 16;
+          const d = i420[uOff + uvRow + (px >> 1)] - 128;
+          const e = i420[vOff + uvRow + (px >> 1)] - 128;
+          const yScaled = 298 * (c > 0 ? c : 0);
+          rgba[dst++] = clampByte((yScaled + 459 * e + 128) >> 8);
+          rgba[dst++] = clampByte((yScaled - 55 * d - 136 * e + 128) >> 8);
+          rgba[dst++] = clampByte((yScaled + 541 * d + 128) >> 8);
+          rgba[dst++] = 255;
+        }
+      }
+      sw.ctx.putImageData(sw.imageData, 0, 0);
+    };
 
     const uploadAndDraw = (width: number, height: number, i420: Uint8Array) => {
       const st = glStateRef.current;
       const canvas = localCanvasRef.current;
-      if (!st || !canvas) return;
+      if (!canvas) return;
+      if (!st) {
+        drawSoftware2d(width, height, i420);
+        return;
+      }
       const { gl, isWebGL2, texY, texU, texV } = st;
 
       const ySize = width * height;
@@ -277,6 +359,7 @@ export const NativeWebGLVideoCanvas = memo(function NativeWebGLVideoCanvas({
           .then((frame) => {
             if (!cancelled && frame && frame.seq > lastSeqRef.current) {
               lastSeqRef.current = frame.seq;
+              paintedForKeyRef.current = true;
               const bytes =
                 frame.i420 instanceof Uint8Array ? frame.i420 : new Uint8Array(frame.i420);
               uploadAndDraw(frame.width, frame.height, bytes);
@@ -290,19 +373,21 @@ export const NativeWebGLVideoCanvas = memo(function NativeWebGLVideoCanvas({
             inFlight = false;
           });
       }
-      if (isPlaying) {
+
+      if (isPlaying || isLoading || (!paintedForKeyRef.current && idlePaintRetries < 60)) {
+        if (!isPlaying && !isLoading) idlePaintRetries += 1;
         rafId = window.requestAnimationFrame(tick);
       }
     };
 
-    // Always pull once immediately (even if paused after a seek) so the current frame paints
+    // Always pull immediately so initial/seeked frames paint without waiting
     tick();
 
     return () => {
       cancelled = true;
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [isPlaying]);
+  }, [isPlaying, isLoading, mediaKey]);
 
   return (
     <canvas
