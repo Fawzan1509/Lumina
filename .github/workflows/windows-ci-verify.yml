@@ -32,22 +32,43 @@ jobs:
       - name: Ensure 64-bit VLC 3.0.24 runtime & test fixture CLI are available
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $vlcDir = "C:\Program Files\VideoLAN\VLC"
           if (-not (Test-Path "$vlcDir\vlc.exe")) {
-            Write-Host "Installing 64-bit VLC 3.0.24 on Windows VM..."
-            $zipUrl = "https://get.videolan.org/vlc/3.0.24/win64/vlc-3.0.24-win64.zip"
+            Write-Host "Downloading official 64-bit VLC 3.0.24 archive directly from download.videolan.org..."
+            $zipUrl = "https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/vlc-3.0.24-win64.zip"
             $zipPath = "$env:TEMP\vlc-3.0.24-win64.zip"
             $extractDir = "$env:TEMP\vlc-extract"
-            Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
-            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+            if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+
+            & curl.exe -fSL --retry 3 --retry-delay 3 -o $zipPath $zipUrl
+            if ($LASTEXITCODE -ne 0) { throw "curl.exe failed downloading VLC archive (exit $LASTEXITCODE)" }
+
+            $zipBytes = (Get-Item $zipPath).Length
+            Write-Host "Downloaded VLC archive: $([Math]::Round($zipBytes / 1MB, 2)) MB"
+            if ($zipBytes -lt 40MB) { throw "Downloaded VLC archive is too small ($zipBytes bytes) - expected > 40 MB ZIP." }
+
+            if (Get-Command 7z -ErrorAction SilentlyContinue) {
+              & 7z x $zipPath "-o$extractDir" -y | Out-Null
+            } else {
+              & tar.exe -xf $zipPath -C $extractDir
+            }
+            if ($LASTEXITCODE -ne 0) { throw "Archive extraction failed (exit $LASTEXITCODE)" }
+
             $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+            if (-not $inner) { throw "Could not locate extracted VLC directory inside $extractDir" }
             New-Item -ItemType Directory -Path $vlcDir -Force | Out-Null
             Copy-Item -Path "$($inner.FullName)\*" -Destination $vlcDir -Recurse -Force
+            if (-not (Test-Path "$vlcDir\vlc.exe")) { throw "vlc.exe missing after extraction into $vlcDir" }
+            Write-Host "Installed 64-bit VLC 3.0.24 into $vlcDir"
           }
 
           if (-not (Test-Path "resources\vlc\libvlc.dll")) {
             Write-Host "Staging bundled 64-bit VLC runtime into resources/vlc..."
             node scripts/stage-vlc-runtime.mjs "$vlcDir"
+            if ($LASTEXITCODE -ne 0) { throw "stage-vlc-runtime.mjs failed (exit $LASTEXITCODE)" }
           } else {
             Write-Host "Using existing bundled VLC runtime in resources/vlc."
           }

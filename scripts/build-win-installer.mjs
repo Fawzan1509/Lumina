@@ -307,13 +307,19 @@ function main() {
     }
   }
 
-  log('Packaging Windows x64 application directory (release/win-unpacked)...');
-  execSync('npx electron-builder --win --dir --config electron-builder.yml', {
-    cwd: ROOT,
-    stdio: 'inherit',
-  });
-
-  buildNsisSetupInstaller();
+  log('Packaging Windows x64 application directory and NSIS installer...');
+  if (process.platform === 'win32') {
+    execSync('npx electron-builder --win nsis --config electron-builder.yml', {
+      cwd: ROOT,
+      stdio: 'inherit',
+    });
+  } else {
+    execSync('npx electron-builder --win --dir --config electron-builder.yml', {
+      cwd: ROOT,
+      stdio: 'inherit',
+    });
+    buildNsisSetupInstaller();
+  }
   validateReleaseOutputs();
 
   log(`SUCCESS! Windows Setup Installer ready at: ${INSTALLER_PATH}`);
