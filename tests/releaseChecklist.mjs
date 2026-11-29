@@ -168,8 +168,24 @@ async function main() {
 
   // Pass 1: First-run, MP4/MKV/MP3/FLAC, fullscreen, settings persistence, Diagnostics page
   await launchInstalledAndRun(async (cdp) => {
+    // Wait up to 8s for React UI to mount cleanly inside packaged Electron
+    let mounted = false;
+    for (let attempt = 0; attempt < 32; attempt += 1) {
+      const rootLen = await cdp.evalJs(`document.getElementById('root')?.innerHTML?.length || 0`);
+      if (rootLen > 100) {
+        mounted = true;
+        break;
+      }
+      await sleep(250);
+    }
+    if (!mounted) {
+      const pageHref = await cdp.evalJs(`window.location.href`);
+      const scriptSrcs = await cdp.evalJs(`Array.from(document.scripts).map((s) => s.src)`);
+      assert(false, `Renderer React UI did not mount (#root empty on ${pageHref}, scripts=${JSON.stringify(scriptSrcs)})`);
+    }
+
     await cdp.evalJs(`document.querySelector('[data-testid="first-run-continue-btn"]')?.click();`);
-    await sleep(250);
+    await sleep(300);
 
     await cdp.captureScreenshot('01-movies-library.png');
 
@@ -196,11 +212,20 @@ async function main() {
     assert(fs0.fullscreen === false, 'Window fullscreen exit failed');
 
     // Open visible Diagnostics page & verify versions/export button
-    await cdp.evalJs(`document.querySelector('[data-testid="sidebar-diagnostics-btn"]')?.click();`);
-    await sleep(300);
+    const clickedDiag = await cdp.evalJs(`(() => {
+      const btn = document.querySelector('[data-testid="sidebar-diagnostics-btn"]');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`);
+    assert(clickedDiag, 'Sidebar diagnostics button not found in DOM');
+    await sleep(400);
     await cdp.captureScreenshot('02-diagnostics-modal.png');
     const diagText = await cdp.evalJs(`document.querySelector('[data-testid="diagnostics-modal"]')?.innerText || ''`);
-    assert(diagText.includes('v1.0.0') && diagText.includes('3.0.24'), 'Diagnostics missing version metadata');
+    assert(
+      diagText.includes('v1.0.0') && diagText.includes('3.0.24'),
+      `Diagnostics missing version metadata (vlc=${JSON.stringify(info.vlcRuntime?.version)}, diagText=${JSON.stringify(diagText.slice(0, 260))})`
+    );
     assert(
       await cdp.evalJs(`Boolean(document.querySelector('[data-testid="export-diagnostic-report-btn"]'))`),
       'Export Diagnostic Report button missing'
