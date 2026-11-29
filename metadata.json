@@ -1,0 +1,6 @@
+{
+  "name": "Lumina Media Player",
+  "description": "A calm desktop media library and player with embedded HTML5 playback, external desktop VLC HTTP control, subtitles, ambient lighting, and background metadata scanning.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

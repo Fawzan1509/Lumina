@@ -1,0 +1,41 @@
+appId: com.lumina.mediaplayer
+productName: Lumina Media Player
+copyright: Copyright © 2026 Lumina Media Player Contributors
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+  - THIRD_PARTY_LICENSES.md
+  - "!node_modules/**/*"
+  - "node_modules/koffi/**/*"
+  - "node_modules/@koromix/koffi-win32-x64/**/*"
+asarUnpack:
+  - "**/node_modules/koffi/**"
+  - "**/node_modules/@koromix/koffi-win32-x64/**"
+  - "dist/samples/**"
+extraResources:
+  - from: resources/vlc
+    to: vlc
+    filter:
+      - "**/*"
+  - from: resources/native
+    to: native
+    filter:
+      - "**/*.dll"
+  - from: THIRD_PARTY_LICENSES.md
+    to: THIRD_PARTY_LICENSES.md
+win:
+  signAndEditExecutable: false
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Lumina Media Player

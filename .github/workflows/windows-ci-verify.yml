@@ -1,0 +1,101 @@
+name: Windows VM Build & Full App Verification
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-vm-verify:
+    name: Build, Install & Test on Real Windows VM
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Ensure 64-bit VLC 3.0.24 runtime & test fixture CLI are available
+        shell: pwsh
+        run: |
+          $vlcDir = "C:\Program Files\VideoLAN\VLC"
+          if (-not (Test-Path "$vlcDir\vlc.exe")) {
+            Write-Host "Installing 64-bit VLC 3.0.24 on Windows VM..."
+            $zipUrl = "https://get.videolan.org/vlc/3.0.24/win64/vlc-3.0.24-win64.zip"
+            $zipPath = "$env:TEMP\vlc-3.0.24-win64.zip"
+            $extractDir = "$env:TEMP\vlc-extract"
+            Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+            New-Item -ItemType Directory -Path $vlcDir -Force | Out-Null
+            Copy-Item -Path "$($inner.FullName)\*" -Destination $vlcDir -Recurse -Force
+          }
+
+          if (-not (Test-Path "resources\vlc\libvlc.dll")) {
+            Write-Host "Staging bundled 64-bit VLC runtime into resources/vlc..."
+            node scripts/stage-vlc-runtime.mjs "$vlcDir"
+          } else {
+            Write-Host "Using existing bundled VLC runtime in resources/vlc."
+          }
+
+      - name: Compile C++17 native performance core, app & Electron main process
+        run: |
+          npm run native:build
+          npm run lint
+          npm run build
+          npm run desktop:compile
+
+      - name: Run unit, native libVLC integration, media, security & stress suites on Windows
+        run: |
+          npm run test:unit
+          npm run test:integration
+          npm run test:media
+          npm run test:security
+          npm run test:stress
+
+      - name: Package Windows x64 Setup .exe Installer
+        run: npm run desktop:build:win
+
+      - name: Silent Install, Launch Real Windows .exe, Run End-to-End Verification & Clean Uninstall
+        run: npm run test:release
+
+      - name: Upload Live Windows VM Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumina-windows-vm-screenshots
+          path: artifacts/windows-e2e/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload Verified Windows Setup Installer (.exe)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumina-windows-setup-installer
+          path: |
+            release/Lumina Media Player-Setup-*-x64.exe
+            THIRD_PARTY_LICENSES.md
+          retention-days: 30
+
+      - name: Attach Verified Installer to GitHub Release (on version tags)
+        if: success() && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/Lumina Media Player-Setup-*-x64.exe
+            THIRD_PARTY_LICENSES.md
