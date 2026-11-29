@@ -17,3 +17,7 @@ coverage/
 Lumina-Media-Player-Complete.zip
 *.exe
 *.blockmap
+resources/vlc/
+resources/native/
+public/assets/aistudio/
+

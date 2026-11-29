@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Lumina Media Player — VLC runtime staging helper
 /**
  * Stages a 64-bit Windows VLC runtime into resources/vlc/ for bundling into
  * Lumina Media Player's Windows installer while preserving LGPL/GPL license files.

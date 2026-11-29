@@ -74,14 +74,20 @@ jobs:
           }
 
       - name: Compile C++17 native performance core, app & Electron main process
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           npm run native:build
           npm run lint
           npm run build
           npm run desktop:compile
 
       - name: Run unit, native libVLC integration, media, security & stress suites on Windows
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           npm run test:unit
           npm run test:integration
           npm run test:media
@@ -89,10 +95,18 @@ jobs:
           npm run test:stress
 
       - name: Package Windows x64 Setup .exe Installer
-        run: npm run desktop:build:win
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm run desktop:build:win
 
       - name: Silent Install, Launch Real Windows .exe, Run End-to-End Verification & Clean Uninstall
-        run: npm run test:release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm run test:release
 
       - name: Upload Live Windows VM Screenshots
         if: always()
