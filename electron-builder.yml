@@ -1,6 +1,7 @@
 appId: com.lumina.mediaplayer
 productName: Lumina Media Player
 copyright: Copyright © 2026 Lumina Media Player Contributors
+publish: null
 directories:
   output: release
 files:
